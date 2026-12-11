@@ -1,8 +1,10 @@
 import hashlib
+import io
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
-from password_analyzer import PasswordAnalyzer, hibp_breach_count
+from password_analyzer import PasswordAnalyzer, evaluate, hibp_breach_count, print_report
 
 
 def label(pwd):
@@ -38,7 +40,63 @@ class Weakness(unittest.TestCase):
         a = PasswordAnalyzer("password")
         self.assertIn("instant", a.crack_time(a.calculate_entropy()))
         a = PasswordAnalyzer("vT9#qL2!xR7@mW4$")
-        self.assertIn("years", a.crack_time(a.calculate_entropy()))
+        self.assertEqual(a.crack_time(a.calculate_entropy()), "longer than the age of the universe")
+        a = PasswordAnalyzer("vT9#qL2!xR7@")
+        self.assertRegex(a.crack_time(a.calculate_entropy()), r"^~[\d,]+ years$")  # no 1e+13 notation
+
+
+class Evaluate(unittest.TestCase):
+    def test_weak(self):
+        r = evaluate("Password123!")
+        self.assertEqual(r["level"], 0)
+        self.assertIn("most-used", r["verdict"])
+        failed = [text for text, ok in r["checks"] if not ok]
+        self.assertEqual(failed, ["Not a common password", "No predictable patterns"])
+        self.assertFalse(any("Argon2id" in t for t in r["tips"]))  # developer note kept out of user tips
+
+    def test_strong_has_no_tips(self):
+        r = evaluate("vT9#qL2!xR7@mW4$")
+        self.assertEqual(r["level"], 4)
+        self.assertTrue(all(ok for _, ok in r["checks"]))
+        self.assertEqual(r["tips"], [])
+
+    def test_every_label_has_a_level(self):
+        for pwd in ("", "abc", "abcdefgh", "Zebra!abcdef9Kq", "kT9#qL2!", "vT9#qL2!xR7@mW4$", "password"):
+            self.assertIn(evaluate(pwd)["level"], range(5))
+
+    def test_cli_report(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print_report("Password123!")
+        out = buf.getvalue()
+        self.assertIn("[#####--------------------]", out)
+        self.assertNotIn("entropy", out)  # misleading next to a common password
+        self.assertIn("[ ] Not a common password", out)
+        out.encode("ascii")  # must print on any Windows code page
+
+
+class Gui(unittest.TestCase):
+    def test_live_update(self):
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as e:  # no display (e.g. CI)
+            self.skipTest(f"no display: {e}")
+        try:
+            import password_gui
+            root.withdraw()
+            app = password_gui.App(root)
+            self.assertEqual(app.verdict.cget("text"), "Start typing a password")
+            self.assertEqual(str(app.breach_btn.state()), "('disabled',)")
+            app.pwd.set("Password123!")
+            self.assertIn("Very weak", app.verdict.cget("text"))
+            self.assertNotIn("bits", app.detail.cget("text"))
+            self.assertFalse(app.breach_btn.instate(["disabled"]))
+            app.pwd.set("vT9#qL2!xR7@mW4$")
+            self.assertIn("Very strong", app.verdict.cget("text"))
+            self.assertTrue(all(l.cget("text").startswith("\u2714") for l in app.checks))
+        finally:
+            root.destroy()
 
 
 class Hibp(unittest.TestCase):

@@ -88,10 +88,16 @@ class PasswordAnalyzer:
         if self.is_common():
             return "instant (in every cracking wordlist)"
         seconds = 2 ** entropy / 2 / GUESSES_PER_SECOND
+        years = seconds / 31_557_600
+        if years >= 1.38e10:
+            return "longer than the age of the universe"
+        if years >= 1e9:
+            return f"~{years / 1e9:.3g} billion years"
+        if years >= 1e6:
+            return f"~{years / 1e6:.3g} million years"
         for unit, size in (("years", 31_557_600), ("days", 86_400), ("hours", 3_600), ("minutes", 60)):
             if seconds >= size:
-                value = seconds / size
-                return f"~{value:.3g} {unit}" if value < 1e6 else f"~{value:.1e} {unit}"
+                return f"~{seconds / size:,.0f} {unit}" if seconds / size >= 100 else f"~{seconds / size:.3g} {unit}"
         return "less than a minute"
 
     def crypto_recommendations(self):
@@ -108,6 +114,44 @@ class PasswordAnalyzer:
         # Recommendation for storage
         recs.append("- Implementation: Store this using Argon2id or BCrypt with a cost factor of 12+.")
         return recs
+
+
+# 0-4 meter level for each label, plus a plain-language verdict for non-experts.
+LEVELS = {
+    "Very Weak (Common Password)": (0, "Very weak: this is one of the most-used passwords"),
+    "Very Weak (Easily Crackable)": (1, "Very weak: could be cracked almost instantly"),
+    "Weak (Subject to Brute Force)": (2, "Weak: make it longer"),
+    "Weak (Predictable Pattern)": (2, "Weak: long, but uses an easy-to-guess pattern"),
+    "Strong": (3, "Strong: good enough for most accounts"),
+    "Very Strong (Secure)": (4, "Very strong: great password"),
+}
+
+
+STORAGE_NOTE = "For developers: store passwords hashed with Argon2id or bcrypt (cost 12+), never in plain text."
+
+
+def evaluate(password):
+    """Everything a UI needs, in one place, so the CLI and GUI always agree."""
+    a = PasswordAnalyzer(password)
+    entropy = a.calculate_entropy()
+    label = a.get_strength_label(entropy)
+    level, verdict = LEVELS[label]
+    return {
+        "level": level,
+        "label": label,
+        "verdict": verdict,
+        "entropy": entropy,
+        "crack_time": a.crack_time(entropy),
+        "checks": [
+            ("At least 12 characters", len(password) >= 12),
+            ("Upper and lower case letters", bool(re.search(r'[a-z]', password) and re.search(r'[A-Z]', password))),
+            ("A number", bool(re.search(r'\d', password))),
+            ("A symbol (e.g. ! # ?)", bool(re.search(r'[^a-zA-Z0-9]', password))),
+            ("Not a common password", not a.is_common()),
+            ("No predictable patterns", not a.find_patterns()),
+        ],
+        "tips": [r[2:] for r in a.crypto_recommendations() if not r.startswith("- Implementation")],
+    }
 
 
 def hibp_breach_count(password, timeout=10):
@@ -136,25 +180,34 @@ def main():
                         help="check Have I Been Pwned (sends only a 5-char hash prefix)")
     args = parser.parse_args()
 
-    pwd = getpass.getpass("Enter password to analyze (input hidden): ")
-    analyzer = PasswordAnalyzer(pwd)
+    print("Password Strength Analyzer. Your typing stays hidden and nothing is saved.")
+    while True:
+        pwd = getpass.getpass("\nType a password (or press Enter to quit): ")
+        if not pwd:
+            break
+        print_report(pwd, args.hibp)
 
-    entropy_score = analyzer.calculate_entropy()
-    strength = analyzer.get_strength_label(entropy_score)
 
-    print(f"\n--- Security Report ---")
-    print(f"Entropy: {entropy_score} bits")
-    print(f"Strength: {strength}")
-    print(f"Est. offline crack time: {analyzer.crack_time(entropy_score)}")
-    if args.hibp:
+def print_report(pwd, hibp=False):
+    r = evaluate(pwd)
+    # ASCII only, so it prints on any Windows console code page.
+    bar = "#" * (r["level"] * 5 + 5) + "-" * ((4 - r["level"]) * 5)
+    print(f"\n  [{bar}]  {r['verdict']}")
+    bits = "" if r["level"] == 0 else f"   (entropy {r['entropy']} bits)"  # upper bound; misleading for common passwords
+    print(f"  Time to crack: {r['crack_time']}{bits}\n")
+    for text, ok in r["checks"]:
+        print(f"  [{'x' if ok else ' '}] {text}")
+    if hibp:
         try:
             count = hibp_breach_count(pwd)
-            print(f"Breaches (HIBP): {'found ' + format(count, ',') + ' times - do NOT use' if count else 'not found'}")
+            print(f"\n  Data breaches: {'FOUND ' + format(count, ',') + ' times. Do not use this password.' if count else 'not found'}")
         except OSError as e:
-            print(f"Breaches (HIBP): check failed ({e})")
-    print("\nCryptographic Recommendations:")
-    for r in analyzer.crypto_recommendations():
-        print(r)
+            print(f"\n  Data breaches: check failed ({e})")
+    if r["tips"]:
+        print("\n  How to improve:")
+        for tip in r["tips"]:
+            print(f"   - {tip}")
+    print(f"\n  {STORAGE_NOTE}")
 
 
 if __name__ == "__main__":
